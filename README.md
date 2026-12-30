@@ -1,3 +1,11 @@
+> **Unified AU-OS v4.0 Master Repository:** This blueprint is now fully merged into **[authenticunlimitedau/AUOS](https://github.com/authenticunlimitedau/AUOS)** (MIT).
+> - **Live AU-OS PWA:** https://auos.pages.dev
+> - **Standalone Safety Tracker (Decoupled Plugin):** https://github.com/authenticunlimitedau/au-safety-tracker
+> - **Master Creator's Suite:** https://github.com/authenticunlimitedau/au-master-suite
+> - **Zero-Prompt Cross-OS One-Shot:** `curl -fsSL https://raw.githubusercontent.com/authenticunlimitedau/AUOS/main/scripts/auos_oneshot.sh | bash`
+
+---
+
 # AU-OS v3.0
 
 **Authentic Unlimited AU-OS — Complete Chromebook & Pixel 10 Feasibility Blueprint**
