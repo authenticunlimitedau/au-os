@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="obsidian-gold">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AU-OS v3.0 — Universal Device Doctor</title>
+  <meta name="theme-color" content="#D4AF37" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">DD</div>
+      <div>
+        <h1>AU-OS Universal Device Doctor</h1>
+        <small>Dual-Plane Hardware Console · Direct WebUSB/WebSerial + Optional wss://127.0.0.1:8443 Bridge</small>
+      </div>
+    </div>
+    <a class="btn btn-sm" href="./au_core.html">&larr; Return to Microkernel</a>
+  </header>
+
+  <main class="content" style="max-width:1100px;margin:20px auto;padding:0 16px;">
+    <div id="dd-root"></div>
+  </main>
+
+  <script type="module">
+    import { mountCartridge } from './cartridges/c2_device_doctor.js';
+    const escapeHtml = (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    mountCartridge(document.getElementById('dd-root'), { state: {}, escapeHtml });
+  </script>
+</body>
+</html>
