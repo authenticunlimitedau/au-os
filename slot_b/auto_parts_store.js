@@ -276,4 +276,38 @@ export class AutoPartsStore {
       coldPointers: this.coldPointers
     };
   }
+
+  static fromSnapshot(state) {
+    if (!Number.isSafeInteger(state?.hardCapBytes) || state.hardCapBytes <= 0
+      || state.hardCapBytes > HOT_CACHE_HARD_CAP_BYTES || typeof state.corsProxyUrl !== 'string'
+      || !Array.isArray(state.primitives) || !Array.isArray(state.coldPointers)) {
+      throw new Error('Invalid snapshot Auto Parts Store.');
+    }
+    if (state.corsProxyUrl && !/^https?:\/\//i.test(state.corsProxyUrl)) {
+      throw new Error('Invalid snapshot CORS proxy URL.');
+    }
+    const store = new AutoPartsStore({ hardCapBytes: state.hardCapBytes, corsProxyUrl: state.corsProxyUrl });
+    store.hotItems.clear();
+    store.coldPointers = [];
+    const stringList = (values) => Array.isArray(values) && values.every((value) => typeof value === 'string');
+    for (const primitive of state.primitives) {
+      const { id, name, inputType, transform, outputType, code, tags, lastAccessedAt } = primitive ?? {};
+      if (![id, name, inputType, transform, outputType, code].every((value) => typeof value === 'string')
+        || !id || !stringList(tags) || !Number.isFinite(lastAccessedAt) || store.hotItems.has(id)) {
+        throw new Error('Invalid snapshot primitive.');
+      }
+      const { record, evicted } = store.putHotPrimitive({ id, name, inputType, transform, outputType, code, tags });
+      if (evicted.length) throw new Error('Snapshot primitives exceed the hot cache budget.');
+      record.lastAccessedAt = lastAccessedAt;
+    }
+    for (const pointer of state.coldPointers) {
+      const { id, uri, title, mimeType, sizeBytes, tags } = pointer ?? {};
+      if (![id, uri, title, mimeType].every((value) => typeof value === 'string')
+        || !id || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0 || !stringList(tags)) {
+        throw new Error('Invalid snapshot cold pointer.');
+      }
+      store.addColdPointer({ id, uri, title, mimeType, sizeBytes, tags });
+    }
+    return store;
+  }
 }

@@ -185,6 +185,50 @@ export async function unwrapVaultKey(wrappedKeyB64, wrapIvB64, kek) {
   );
 }
 
+// Copy only the public derivation parameters and wrapped key. Never serialize the DEK.
+export function validateVaultRecovery(record) {
+  const isBase64 = (value, min, max = min) => {
+    if (typeof value !== 'string' || value.length > Math.ceil(max / 3) * 4) return false;
+    try {
+      const bytes = fromBase64(value);
+      return bytes.length >= min && bytes.length <= max && toBase64(bytes) === value;
+    } catch {
+      return false;
+    }
+  };
+  if (record?.version !== 1 || !isBase64(record.wrappedKeyB64, 48) || !isBase64(record.wrapIvB64, 12)) {
+    throw new Error('Invalid vault recovery record.');
+  }
+  const { version, mode, wrappedKeyB64, wrapIvB64 } = record;
+  const common = { version, mode, wrappedKeyB64, wrapIvB64 };
+  if (mode === 'pbkdf2' && isBase64(record.pbkdf2SaltB64, 16)) {
+    // Version 1 fixes PBKDF2-SHA256 at 600,000 iterations.
+    return { ...common, pbkdf2SaltB64: record.pbkdf2SaltB64 };
+  }
+  if (mode === 'webauthn-prf' && isBase64(record.prfSaltB64, 32) && isBase64(record.credentialIdB64, 1, 1023)) {
+    return { ...common, prfSaltB64: record.prfSaltB64, credentialIdB64: record.credentialIdB64 };
+  }
+  throw new Error('Invalid vault unlock parameters.');
+}
+
+export async function unlockVaultRecovery(record, passphrase) {
+  const recovery = validateVaultRecovery(record);
+  let kek;
+  if (recovery.mode === 'pbkdf2') {
+    if (!passphrase) throw new Error('Enter the original vault passphrase.');
+    kek = await deriveKekFromPassphrase(passphrase, fromBase64(recovery.pbkdf2SaltB64));
+  } else {
+    const { prfFirst } = await authenticatePasskeyWithPrf(recovery.credentialIdB64, recovery.prfSaltB64);
+    if (!prfFirst) throw new Error('The original passkey did not return PRF output.');
+    kek = await deriveKekFromPrfSecret(prfFirst, fromBase64(recovery.prfSaltB64));
+  }
+  try {
+    return await unwrapVaultKey(recovery.wrappedKeyB64, recovery.wrapIvB64, kek);
+  } catch {
+    throw new Error('Unable to unlock the vault with that credential.');
+  }
+}
+
 /**
  * Encrypt / decrypt arbitrary JSON payloads with AES-256-GCM.
  */

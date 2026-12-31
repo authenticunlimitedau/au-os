@@ -2,7 +2,7 @@
  * AU-OS v3.0 Service Worker (sw.js)
  * Zero-Termux offline caching + optional COOP/COEP header injection for GitHub Pages fallback.
  */
-const CACHE_NAME = 'au-os-v3-core-cache-v1';
+const CACHE_NAME = 'au-os-v3-core-cache-v2';
 const CORE_ASSETS = [
   './',
   './index.html',

@@ -3,7 +3,7 @@
  * Quota Workspace, and 4-Layer Brain Router (mcp_host.js)
  */
 
-import { SecretSanitizer, encryptVaultPayload, decryptVaultPayload } from './auth_passkey.js';
+import { SecretSanitizer, encryptVaultPayload, decryptVaultPayload, validateVaultRecovery } from './auth_passkey.js';
 
 export const ALLOWED_SLOT_TYPES = new Set([
   'MediaStream',
@@ -99,6 +99,28 @@ export class FiveBayGarage {
       { id: 'bay_4', status: 'empty', build: null },
       { id: 'bay_5', status: 'empty', build: null }
     ];
+  }
+
+  static fromSnapshot(bays) {
+    const garage = new FiveBayGarage();
+    if (!Array.isArray(bays) || bays.length !== garage.bays.length) {
+      throw new Error('Invalid snapshot garage.');
+    }
+    for (const bay of garage.bays) {
+      const saved = bays.find((entry) => entry?.id === bay.id);
+      if (saved?.status === 'empty' && saved.build === null) continue;
+      const build = saved?.build;
+      if (saved?.status !== 'active' || !build || !ALLOWED_SLOT_TYPES.has(build.slotType)
+        || ![build.name, build.cartridge, build.code, build.createdAt].every((value) => typeof value === 'string')
+        || !Number.isFinite(Date.parse(build.createdAt)) || !Array.isArray(build.primitives)
+        || !build.primitives.every((id) => typeof id === 'string')) {
+        throw new Error('Invalid snapshot bay or build.');
+      }
+      const { name, cartridge, slotType, primitives, code, createdAt } = build;
+      bay.status = 'active';
+      bay.build = SecretSanitizer.scrubObject({ name, cartridge, slotType, primitives, code, createdAt });
+    }
+    return garage;
   }
 
   activeCount() {
@@ -238,12 +260,13 @@ export function buildSanitizedSnapshot(stateObj) {
   return { snapshot: sanitized, sizeBytes: bytes };
 }
 
-export async function exportEncryptedSnapshot(stateObj, dek) {
+export async function exportEncryptedSnapshot(stateObj, dek, recovery) {
   const { snapshot } = buildSanitizedSnapshot(stateObj);
   const envelope = await encryptVaultPayload(snapshot, dek, {
     type: 'self-cloning-snapshot',
     maxCapMB: 12
   });
+  if (recovery !== undefined) envelope.recovery = validateVaultRecovery(recovery);
   const encodedBytes = new TextEncoder().encode(JSON.stringify(envelope)).length;
   if (encodedBytes >= MAX_SNAPSHOT_BYTES) {
     throw new Error(`Encrypted snapshot exceeds 12 MB Gmail-safe cap (${(encodedBytes / (1024 * 1024)).toFixed(2)} MB).`);

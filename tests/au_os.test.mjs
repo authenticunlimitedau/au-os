@@ -7,6 +7,7 @@ import {
   deriveKekFromPassphrase,
   createWrappedVaultKey,
   unwrapVaultKey,
+  unlockVaultRecovery,
   encryptVaultPayload,
   decryptVaultPayload,
   generateSigningKeyPair,
@@ -139,4 +140,193 @@ test('Cartridges & Doctor: Quantum Bell State, SGP4, Hawkes, WireGuard, Brain of
   assert.equal(doc.passedCritical, true);
   const phoenix = runPhoenixChecks({ stateObj: {}, quotaStatus: { blocked: false, percent: 1 }, doctorReport: doc });
   assert.equal(phoenix.allPassed, true);
+});
+
+test('Core: approval dismissal and encrypted snapshot recovery and restore', { timeout: 10_000 }, async (t) => {
+  const storage = new Map();
+  const alerts = [];
+  let registrations = 0;
+  const prf = crypto.getRandomValues(new Uint8Array(32));
+  const credential = {
+    rawId: Uint8Array.of(1, 2, 3).buffer,
+    getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prf.buffer } } })
+  };
+  t.mock.method(globalThis, 'setInterval', () => {});
+  t.mock.method(URL, 'createObjectURL', (blob) => {
+    downloaded = blob;
+    return 'blob:test';
+  });
+  let downloaded;
+  const override = (name, value) => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
+  };
+  override('window', { innerWidth: 500 });
+  override('location', { hostname: 'localhost' });
+  override('PublicKeyCredential', class {});
+  override('navigator', {
+    locks: { request: async (_name, run) => run() },
+    credentials: { create: async () => { registrations++; return credential; }, get: async () => credential }
+  });
+  override('localStorage', { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) });
+  override('alert', (message) => alerts.push(message));
+
+  class Element {
+    listeners = new Map();
+    classList = { add() {}, toggle() {} };
+    isConnected = true;
+    open = false;
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    click() {}
+    querySelectorAll() { return []; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    async fire(type, props = {}) {
+      const event = { target: this, preventDefault() {}, ...props };
+      await Promise.all(Array.from(this.listeners.get(type) ?? [], (fn) => fn(event)));
+    }
+  }
+
+  let document;
+  let nodes;
+  let nav;
+  let theme;
+  function newPage() {
+    nodes = new Map();
+    const el = (id) => {
+      if (!nodes.has(id)) nodes.set(id, new Element());
+      return nodes.get(id);
+    };
+    nav = Object.fromEntries(['core', 'vault', 'store', 'snapshots'].map((view) => {
+      const button = new Element();
+      button.dataset = { view };
+      return [view, button];
+    }));
+    let viewIds = [];
+    Object.defineProperty(el('view-root'), 'innerHTML', {
+      set(html) {
+        for (const id of viewIds) {
+          el(id).isConnected = false;
+          nodes.delete(id);
+        }
+        viewIds = Array.from(html.matchAll(/\bid="([^"]+)"/g), (match) => match[1]);
+        this.html = html;
+      },
+      get() { return this.html; }
+    });
+    el('theme-select').options = ['obsidian-gold', 'electric-cyan'].map((value) => ({ value }));
+    document = {
+      documentElement: { setAttribute: (_name, value) => { theme = value; }, getAttribute: () => theme },
+      getElementById: el,
+      querySelectorAll: () => Object.values(nav),
+      createElement: () => new Element()
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: document });
+    return el;
+  }
+  t.after(() => { delete globalThis.document; });
+
+  let el = newPage();
+  const { requestHumanApproval } = await import('../slot_b/core_app.js?initial');
+  const dismissed = requestHumanApproval('First', 'Dismiss me');
+  assert.equal(await requestHumanApproval('Overlap', 'Do not replace First'), false);
+  assert.equal(el('approval-title').textContent, 'First');
+  await el('approval-dialog').fire('cancel');
+  const next = requestHumanApproval('Second', 'Approve me');
+  await el('approval-confirm').fire('click');
+  assert.deepEqual(await Promise.all([dismissed, next]), [false, true]);
+  assert.equal(el('approval-confirm').listeners.get('click').size, 0);
+  assert.equal(el('approval-dialog').listeners.get('cancel').size, 0);
+
+  const passphrase = 'test vault passphrase';
+  for (const mode of ['pbkdf2', 'webauthn-prf']) {
+    storage.clear();
+    el = newPage();
+    await import(`../slot_b/core_app.js?setup-${mode}`);
+    const button = mode === 'pbkdf2' ? 'unlock-pbkdf2-btn' : 'reg-passkey-btn';
+    await nav.vault.fire('click');
+    el('vault-passphrase').value = passphrase;
+    await el(button).fire('click');
+    const record = JSON.parse(storage.get('au_os_vault_recovery_v1'));
+    assert.equal(record.mode, mode);
+    assert.equal(Object.hasOwn(record, 'dek'), false);
+    await nav.core.fire('click');
+    await el('quick-bay-btn').fire('click');
+    el('theme-select').value = 'electric-cyan';
+    await el('theme-select').fire('change');
+    await nav.snapshots.fire('click');
+    await el('export-enc-btn').fire('click');
+    let exported = downloaded;
+    const envelope = JSON.parse(await exported.text());
+    assert.deepEqual(envelope.recovery, record);
+    const dek = await unlockVaultRecovery(record, passphrase);
+    const saved = await importEncryptedSnapshot(envelope, dek);
+    saved.connectors[0].optedIn = true;
+    saved.store.primitives[0].name = 'Restored test primitive';
+    const backupFile = async (payload) => {
+      const { envelope } = await exportEncryptedSnapshot(payload, dek, record);
+      return new Blob([JSON.stringify(envelope)]);
+    };
+    exported = await backupFile(saved);
+
+    el = newPage();
+    await import(`../slot_b/core_app.js?reload-${mode}`);
+    await nav.vault.fire('click');
+    el('vault-passphrase').value = passphrase;
+    await el(mode === 'pbkdf2' ? 'reg-passkey-btn' : 'unlock-pbkdf2-btn').fire('click');
+    assert.match(alerts.at(-1), /different unlock method/);
+    el('vault-passphrase').value = passphrase;
+    await el(button).fire('click');
+    assert.match(el('view-root').innerHTML, /Vault Unlocked/);
+    assert.deepEqual(JSON.parse(storage.get('au_os_vault_recovery_v1')), record);
+
+    // Use a fresh installation and the downloaded bytes only.
+    storage.clear();
+    el = newPage();
+    await import(`../slot_b/core_app.js?recovery-${mode}`);
+    await nav.snapshots.fire('click');
+    const restore = async (file, approve = true, password = passphrase) => {
+      el('snapshot-passphrase').value = password;
+      const outcome = el('import-enc-file').fire('change', { target: { files: [file] } });
+      if (approve !== null) {
+        const deadline = Date.now() + 2500;
+        while (!el('approval-dialog').open && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.equal(el('approval-dialog').open, true, el('snapshot-log').textContent);
+        assert.match(el('approval-body').textContent, /opt in to: Education/);
+        await el(approve ? 'approval-confirm' : 'approval-cancel').fire('click');
+      }
+      await outcome;
+    };
+    if (mode === 'pbkdf2') {
+      await restore(exported, null, 'wrong passphrase');
+      assert.match(el('snapshot-log').textContent, /Import failed/);
+      await restore(exported, false);
+      assert.match(el('snapshot-log').textContent, /Restore cancelled/);
+      assert.equal(storage.size, 0);
+      await restore(await backupFile({ ...saved, bays: [] }), null);
+      assert.match(el('snapshot-log').textContent, /Invalid snapshot garage/);
+      assert.equal(storage.size, 0);
+      assert.equal(theme, 'obsidian-gold');
+    }
+    await restore(exported);
+    assert.match(el('snapshot-log').textContent, /Restored snapshot/);
+    assert.equal(theme, 'electric-cyan');
+    assert.deepEqual(JSON.parse(storage.get('au_os_vault_recovery_v1')), record);
+    await nav.core.fire('click');
+    assert.match(el('view-root').innerHTML, /Build #/);
+    await nav.vault.fire('click');
+    assert.match(el('view-root').innerHTML, /OPTED-IN/);
+    await nav.snapshots.fire('click');
+    await el('export-enc-btn').fire('click');
+    const restored = await importEncryptedSnapshot(JSON.parse(await downloaded.text()), dek);
+    assert.equal(restored.store.primitives[0].name, 'Restored test primitive');
+  }
+  assert.equal(registrations, 1);
 });

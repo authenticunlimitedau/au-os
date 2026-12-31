@@ -12,7 +12,8 @@ import {
   deriveKekFromPassphrase,
   deriveKekFromPrfSecret,
   createWrappedVaultKey,
-  unwrapVaultKey,
+  validateVaultRecovery,
+  unlockVaultRecovery,
   registerPasskeyWithPrf,
   authenticatePasskeyWithPrf,
   generateSigningKeyPair,
@@ -31,7 +32,8 @@ import {
   BrainRouter,
   exportEncryptedSnapshot,
   importEncryptedSnapshot,
-  ISOLATED_NAMESPACES
+  ISOLATED_NAMESPACES,
+  MAX_SNAPSHOT_BYTES
 } from './mcp_host.js';
 import { runDoctor, runPhoenixChecks, downloadStaticFile } from './doctor.js';
 
@@ -99,6 +101,11 @@ function getSnapshotPayload() {
 export function requestHumanApproval(title, bodyText) {
   return new Promise((resolve) => {
     const dlg = document.getElementById('approval-dialog');
+    if (dlg.open) {
+      resolve(false);
+      return;
+    }
+    dlg.showModal();
     document.getElementById('approval-title').textContent = title;
     document.getElementById('approval-body').textContent = bodyText;
     const onConfirm = () => { cleanup(); dlg.close(); resolve(true); };
@@ -106,10 +113,15 @@ export function requestHumanApproval(title, bodyText) {
     const cleanup = () => {
       document.getElementById('approval-confirm').removeEventListener('click', onConfirm);
       document.getElementById('approval-cancel').removeEventListener('click', onCancel);
+      dlg.removeEventListener('cancel', onNativeCancel);
+    };
+    const onNativeCancel = (event) => {
+      event.preventDefault();
+      onCancel();
     };
     document.getElementById('approval-confirm').addEventListener('click', onConfirm);
     document.getElementById('approval-cancel').addEventListener('click', onCancel);
-    dlg.showModal();
+    dlg.addEventListener('cancel', onNativeCancel);
   });
 }
 
@@ -331,6 +343,24 @@ function renderCoreView(root) {
   });
 }
 
+const VAULT_RECOVERY_STORAGE = 'au_os_vault_recovery_v1';
+let vaultBusy = false;
+
+function readVaultRecovery() {
+  const stored = localStorage.getItem(VAULT_RECOVERY_STORAGE);
+  return stored === null ? null : validateVaultRecovery(JSON.parse(stored));
+}
+
+async function saveNewVault(record) {
+  const recovery = validateVaultRecovery(record);
+  // Serialize first-time setup across both slots and tabs on this origin.
+  await navigator.locks.request(VAULT_RECOVERY_STORAGE, () => {
+    if (readVaultRecovery()) throw new Error('A vault already exists. Unlock it with its original method.');
+    localStorage.setItem(VAULT_RECOVERY_STORAGE, JSON.stringify(recovery));
+  });
+  return recovery;
+}
+
 function renderVaultView(root) {
   const hw = detectHardwareSecurityCapabilities();
   root.innerHTML = `
@@ -348,7 +378,7 @@ function renderVaultView(root) {
           <h3>1. Passkey (Titan C / Titan M2) &amp; PBKDF2 Fallback</h3>
           <p class="muted">Never extracts raw FIDO2 private keys. Wraps a random AES-256-GCM DEK via WebAuthn PRF or 600,000-iteration PBKDF2-SHA256.</p>
           <div class="stack">
-            <button id="reg-passkey-btn" class="btn btn-primary" type="button">Register WebAuthn Passkey (PRF)</button>
+            <button id="reg-passkey-btn" class="btn btn-primary" type="button">Initialize / Unlock via WebAuthn PRF</button>
             <input id="vault-passphrase" type="password" placeholder="Or enter passphrase for PBKDF2-SHA256 (600k iter)" />
             <button id="unlock-pbkdf2-btn" class="btn" type="button">Initialize / Unlock via PBKDF2-SHA256</button>
             <div class="muted" style="font-size:0.78rem;"><strong>WebNFC:</strong> ${escapeHtml(hw.webNFC.note)}</div>
@@ -408,48 +438,53 @@ function renderVaultView(root) {
     </section>
   `;
 
-  document.getElementById('reg-passkey-btn').addEventListener('click', async () => {
+  const openVault = async (mode, passphrase) => {
+    if (vaultBusy) return;
+    vaultBusy = true;
     try {
-      const reg = await registerPasskeyWithPrf();
-      if (reg.prfFirst) {
-        const kek = await deriveKekFromPrfSecret(reg.prfFirst, fromBase64(reg.prfSaltB64));
-        const wrapped = await createWrappedVaultKey(kek);
-        appState.vaultDek = wrapped.dek;
-        appState.vaultRecord = { mode: 'webauthn-prf', credentialIdB64: reg.credentialIdB64, prfSaltB64: reg.prfSaltB64, ...wrapped };
-        alert('Titan Passkey registered with PRF! AES-256-GCM vault key wrapped and unlocked.');
+      let recovery = readVaultRecovery();
+      let dek;
+      if (recovery) {
+        if (recovery.mode !== mode) throw new Error('This vault already uses a different unlock method. Use its original credential.');
+        dek = await unlockVaultRecovery(recovery, passphrase);
       } else {
-        appState.vaultRecord = { mode: 'webauthn-no-prf', credentialIdB64: reg.credentialIdB64, prfSaltB64: reg.prfSaltB64 };
-        alert('Passkey registered! Authenticator did not return PRF output—use PBKDF2-SHA256 fallback below to wrap vault DEK.');
+        let params;
+        let kek;
+        if (mode === 'webauthn-prf') {
+          const reg = await registerPasskeyWithPrf();
+          const { credentialIdB64, prfSaltB64 } = reg;
+          const prfFirst = reg.prfFirst ?? (reg.prfEnabled
+            ? (await authenticatePasskeyWithPrf(credentialIdB64, prfSaltB64)).prfFirst
+            : null);
+          if (!prfFirst) throw new Error('No PRF output from this passkey. Initialize with a passphrase instead.');
+          params = { credentialIdB64, prfSaltB64 };
+          kek = await deriveKekFromPrfSecret(prfFirst, fromBase64(prfSaltB64));
+        } else {
+          if (passphrase.length < 8) throw new Error('Enter a passphrase of at least 8 characters.');
+          const salt = crypto.getRandomValues(new Uint8Array(16));
+          params = { pbkdf2SaltB64: toBase64(salt) };
+          kek = await deriveKekFromPassphrase(passphrase, salt);
+        }
+        const wrapped = await createWrappedVaultKey(kek);
+        recovery = await saveNewVault({ version: 1, mode, ...params, ...wrapped });
+        dek = wrapped.dek;
       }
-      renderVaultView(root);
+      appState.vaultRecord = recovery;
+      appState.vaultDek = dek;
+      if (appState.activeView === 'vault') renderVaultView(root);
     } catch (err) {
-      alert(`Passkey notice: ${err.message}`);
+      alert(`Vault notice: ${err.message}`);
+    } finally {
+      vaultBusy = false;
     }
-  });
+  };
 
-  document.getElementById('unlock-pbkdf2-btn').addEventListener('click', async () => {
-    const pass = document.getElementById('vault-passphrase').value;
-    if (!pass || pass.length < 8) {
-      alert('Enter a passphrase of at least 8 characters.');
-      return;
-    }
-    const salt = appState.vaultRecord?.pbkdf2SaltB64
-      ? fromBase64(appState.vaultRecord.pbkdf2SaltB64)
-      : crypto.getRandomValues(new Uint8Array(16));
-    const kek = await deriveKekFromPassphrase(pass, salt, PBKDF2_ITERATIONS);
-    if (appState.vaultRecord?.wrappedKeyB64 && appState.vaultRecord?.mode === 'pbkdf2') {
-      try {
-        appState.vaultDek = await unwrapVaultKey(appState.vaultRecord.wrappedKeyB64, appState.vaultRecord.wrapIvB64, kek);
-      } catch {
-        alert('Incorrect passphrase for existing vault key.');
-        return;
-      }
-    } else {
-      const wrapped = await createWrappedVaultKey(kek);
-      appState.vaultDek = wrapped.dek;
-      appState.vaultRecord = { mode: 'pbkdf2', pbkdf2SaltB64: toBase64(salt), wrappedKeyB64: wrapped.wrappedKeyB64, wrapIvB64: wrapped.wrapIvB64 };
-    }
-    renderVaultView(root);
+  document.getElementById('reg-passkey-btn').addEventListener('click', () => openVault('webauthn-prf'));
+  document.getElementById('unlock-pbkdf2-btn').addEventListener('click', () => {
+    const input = document.getElementById('vault-passphrase');
+    const passphrase = input.value;
+    input.value = '';
+    return openVault('pbkdf2', passphrase);
   });
 
   document.getElementById('gen-rbac-btn').addEventListener('click', async () => {
@@ -618,6 +653,28 @@ function renderStoreView(root) {
   });
 }
 
+function prepareSnapshotRestore(snapshot) {
+  const theme = snapshot?.theme;
+  const themeSelect = document.getElementById('theme-select');
+  if (snapshot?.schema !== 'au-os-snapshot-v3' || typeof snapshot.exportedAt !== 'string'
+    || !Number.isFinite(Date.parse(snapshot.exportedAt))
+    || !Array.from(themeSelect.options).some((option) => option.value === theme)
+    || !Array.isArray(snapshot.connectors) || snapshot.connectors.length !== appState.connectors.length) {
+    throw new Error('Invalid AU-OS snapshot schema.');
+  }
+  const connectors = appState.connectors.map((connector) => {
+    const saved = snapshot.connectors.find((entry) => entry?.id === connector.id);
+    if (typeof saved?.optedIn !== 'boolean') throw new Error('Invalid snapshot connector settings.');
+    return { ...connector, optedIn: saved.optedIn, status: saved.optedIn ? 'OPTED-IN (READY)' : 'DORMANT' };
+  });
+  return {
+    theme,
+    connectors,
+    garage: FiveBayGarage.fromSnapshot(snapshot.bays),
+    store: AutoPartsStore.fromSnapshot(snapshot.store)
+  };
+}
+
 function renderSnapshotsView(root) {
   root.innerHTML = `
     <section class="card">
@@ -632,11 +689,13 @@ function renderSnapshotsView(root) {
       <div class="grid-2">
         <div class="bay-card">
           <h3>Export / Import Encrypted Snapshot</h3>
-          <p class="muted">Requires Layer 1 Vault DEK unlocked. Enforces strict &lt; 12 MB limit (safe under Gmail's 25 MB cap after Base64 overhead).</p>
+          <p class="muted">Unlock your vault before exporting or restoring. In a browser with no vault, use the backup and its original passkey or passphrase to recover it. Snapshots must be smaller than 12 MB.</p>
           <div class="row">
             <button id="export-enc-btn" class="btn btn-primary" type="button">Export .au-vault.enc.json</button>
             <button id="export-plain-btn" class="btn" type="button">Export Sanitized .json</button>
           </div>
+          <label class="muted" for="snapshot-passphrase">Original passphrase (for recovery in a browser with no vault)</label>
+          <input id="snapshot-passphrase" type="password" autocomplete="off" />
           <label class="muted" style="margin-top:8px;">Import Encrypted Snapshot:
             <input id="import-enc-file" type="file" accept=".json" style="margin-top:4px;" />
           </label>
@@ -662,15 +721,20 @@ function renderSnapshotsView(root) {
       alert('Unlock Layer 1 Hardware Vault first so the snapshot can be encrypted with AES-256-GCM.');
       return;
     }
-    const { envelope, sizeBytes } = await exportEncryptedSnapshot(getSnapshotPayload(), appState.vaultDek);
-    const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `au-os-snapshot-${Date.now()}.au-vault.enc.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    document.getElementById('snapshot-log').textContent = `Exported encrypted snapshot: ${(sizeBytes / 1024).toFixed(2)} KB (< 12 MB cap).`;
+    const log = document.getElementById('snapshot-log');
+    try {
+      const { envelope, sizeBytes } = await exportEncryptedSnapshot(getSnapshotPayload(), appState.vaultDek, appState.vaultRecord);
+      const blob = new Blob([JSON.stringify(envelope)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `au-os-snapshot-${Date.now()}.au-vault.enc.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      log.textContent = `Exported encrypted snapshot: ${(sizeBytes / 1024).toFixed(2)} KB (< 12 MB cap).`;
+    } catch (err) {
+      log.textContent = `Export failed: ${err.message}`;
+    }
   });
 
   document.getElementById('export-plain-btn').addEventListener('click', () => {
@@ -687,17 +751,50 @@ function renderSnapshotsView(root) {
 
   document.getElementById('import-enc-file').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    if (!appState.vaultDek) {
-      alert('Unlock Layer 1 Vault first to decrypt this snapshot.');
-      return;
-    }
+    e.target.value = '';
+    if (!file || vaultBusy) return;
+    const passInput = document.getElementById('snapshot-passphrase');
+    const passphrase = passInput.value;
+    passInput.value = '';
+    const log = document.getElementById('snapshot-log');
+    vaultBusy = true;
     try {
+      if (file.size >= MAX_SNAPSHOT_BYTES) throw new Error('Snapshot exceeds the 12 MB limit.');
       const envelope = JSON.parse(await file.text());
-      const decrypted = await importEncryptedSnapshot(envelope, appState.vaultDek);
-      document.getElementById('snapshot-log').textContent = `Decrypted snapshot (${decrypted.schema}) from ${decrypted.exportedAt}.`;
+      let dek = appState.vaultDek;
+      let recovery;
+      if (!dek) {
+        if (readVaultRecovery()) throw new Error('Unlock your existing vault before restoring a snapshot.');
+        if (envelope?.format !== 'au-vault.enc.json' || !envelope.recovery) {
+          throw new Error('This file has no vault recovery record. Unlock the original vault to restore it.');
+        }
+        recovery = validateVaultRecovery(envelope.recovery);
+        dek = await unlockVaultRecovery(recovery, passphrase);
+      }
+      const snapshot = await importEncryptedSnapshot(envelope, dek);
+      const { garage, store, connectors, theme } = prepareSnapshotRestore(snapshot);
+      const newOptIns = connectors.filter((connector, i) => connector.optedIn && !appState.connectors[i].optedIn);
+      if (!log.isConnected) return;
+      const approved = await requestHumanApproval(
+        'Restore Encrypted Snapshot',
+        `Replace the current garage, store, connector settings, and theme?${newOptIns.length
+          ? ` This will opt in to: ${newOptIns.map((connector) => connector.label).join(', ')}.` : ''}`
+      );
+      if (!approved || !log.isConnected) {
+        log.textContent = 'Restore cancelled.';
+        return;
+      }
+      if (recovery) {
+        appState.vaultRecord = await saveNewVault(recovery);
+        appState.vaultDek = dek;
+      }
+      applyTheme(theme);
+      Object.assign(appState, { garage, store, connectors });
+      log.textContent = `Restored snapshot from ${snapshot.exportedAt}.`;
     } catch (err) {
-      document.getElementById('snapshot-log').textContent = `Import failed: ${err.message}`;
+      log.textContent = `Import failed: ${err.message}`;
+    } finally {
+      vaultBusy = false;
     }
   });
 
@@ -877,16 +974,18 @@ function initGuideOverlay() {
 /* ============================================================================
    BOOT SEQUENCE
    ============================================================================ */
+function applyTheme(theme) {
+  localStorage.setItem('au_os_theme', theme);
+  document.documentElement.setAttribute('data-theme', theme);
+  document.getElementById('theme-select').value = theme;
+}
+
 async function boot() {
-  // Theme switcher
   const themeSelect = document.getElementById('theme-select');
   const savedTheme = localStorage.getItem('au_os_theme') || 'obsidian-gold';
   document.documentElement.setAttribute('data-theme', savedTheme);
   themeSelect.value = savedTheme;
-  themeSelect.addEventListener('change', (e) => {
-    document.documentElement.setAttribute('data-theme', e.target.value);
-    localStorage.setItem('au_os_theme', e.target.value);
-  });
+  themeSelect.addEventListener('change', (e) => applyTheme(e.target.value));
 
   // Register Service Worker
   if ('serviceWorker' in navigator) {
