@@ -1,0 +1,9 @@
+{
+  "install": "node --version && npm test && npm run doctor",
+  "terminals": [
+    {
+      "name": "AU-OS COOP/COEP Preview",
+      "command": "npm run serve -- --slot=a"
+    }
+  ]
+}

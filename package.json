@@ -1,0 +1,17 @@
+{
+  "name": "authentic-unlimited-au-os",
+  "version": "3.0.0",
+  "description": "Authentic Unlimited AU-OS v3.0 — Chromebook (ChromeOS) & Pixel 10 Zero-Termux PWA Microkernel",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/au_os.test.mjs",
+    "doctor": "node scripts/promote.mjs --dry-run",
+    "serve": "node scripts/serve.mjs",
+    "promote:dry-run": "node scripts/promote.mjs --dry-run",
+    "promote": "node scripts/promote.mjs --approve"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
